@@ -115,6 +115,8 @@ Each cycle makes a fixed number of calls per Instance regardless of how many res
 - 1 × `GET /projects` plus one `GET /projects/{uuid}` per project, on the Topology interval only
 
 On failure the last known state is retained and marked stale.
+
+One cycle runs at a time. A forced refresh or a config edit during a cycle waits for it to finish.
 _Avoid_: refresh, sync, watch
 
 ## Keybindings
