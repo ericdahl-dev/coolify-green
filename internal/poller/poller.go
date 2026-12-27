@@ -70,6 +70,11 @@ type instanceCache struct {
 type Poller struct {
 	factory ClientFactory
 
+	// polling is held for a whole cycle, so a refresh waits for the poll in
+	// flight. It guards what is inside each instanceCache; mu guards the rest.
+	// Take polling before mu.
+	polling sync.Mutex
+
 	mu         sync.Mutex
 	cfg        *config.Config
 	current    []state.ProjectState
@@ -78,6 +83,8 @@ type Poller struct {
 	caches     map[string]*instanceCache
 	dispatcher *webhooks.Dispatcher
 	stuck      map[string]*stuckEntry
+	// rebuildTopology asks the next poll to drop its cached project maps.
+	rebuildTopology bool
 
 	// now is swappable in tests so threshold crossings can be exercised
 	// without waiting on the wall clock.
@@ -163,9 +170,7 @@ func (p *Poller) ReloadConfig(ctx context.Context, cfg *config.Config, ch chan<-
 func (p *Poller) InvalidateTopology() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, c := range p.caches {
-		c.topologyOK = false
-	}
+	p.rebuildTopology = true
 }
 
 // FetchDeploymentLogs reads one deployment in full, for the log drill-down.
@@ -173,12 +178,15 @@ func (p *Poller) InvalidateTopology() {
 // build log.
 func (p *Poller) FetchDeploymentLogs(ctx context.Context, instance, deploymentUUID string) ([]coolify.LogLine, error) {
 	p.mu.Lock()
-	cache := p.caches[instance]
+	var client Fetcher
+	if cache := p.caches[instance]; cache != nil {
+		client = cache.client
+	}
 	p.mu.Unlock()
-	if cache == nil || cache.client == nil {
+	if client == nil {
 		return nil, fmt.Errorf("no connection to instance %q", instance)
 	}
-	dep, err := cache.client.Deployment(ctx, deploymentUUID)
+	dep, err := client.Deployment(ctx, deploymentUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +197,22 @@ func (p *Poller) FetchDeploymentLogs(ctx context.Context, instance, deploymentUU
 // snapshot. It is exported so the initial fetch and forced refreshes share one
 // path with the ticker.
 func (p *Poller) Poll(ctx context.Context, ch chan<- state.Snapshot) {
+	p.polling.Lock()
+	defer p.polling.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+
 	p.mu.Lock()
-	cfg := p.cfg
+	// cfg and caches go together: a reload swaps both, and a poll that began
+	// before it must not put a client with the old token in the new caches.
+	cfg, caches := p.cfg, p.caches
+	if p.rebuildTopology {
+		p.rebuildTopology = false
+		for _, c := range caches {
+			c.topologyOK = false
+		}
+	}
 	prev := make([]state.ProjectState, len(p.current))
 	copy(prev, p.current)
 	p.mu.Unlock()
@@ -201,7 +223,7 @@ func (p *Poller) Poll(ctx context.Context, ch chan<- state.Snapshot) {
 		inventory []state.InventoryProject
 	)
 	for _, inst := range cfg.EnabledInstances() {
-		instState, instProjects, instInventory := p.pollInstance(ctx, cfg, inst, prev)
+		instState, instProjects, instInventory := p.pollInstance(ctx, cfg, p.cacheFor(caches, inst.Name), inst, prev)
 		instances = append(instances, instState)
 		projects = append(projects, instProjects...)
 		inventory = append(inventory, instInventory...)
@@ -214,12 +236,13 @@ func (p *Poller) Poll(ctx context.Context, ch chan<- state.Snapshot) {
 		p.inventory = inventory
 	}
 	events := p.evaluateStuck(projects, instances)
+	dispatcher := p.dispatcher
 	p.mu.Unlock()
 
 	// Dispatch outside the lock: a slow webhook endpoint must not stall
 	// Snapshot() and freeze the dashboard.
 	for _, evt := range events {
-		p.dispatcher.Dispatch(evt)
+		dispatcher.Dispatch(evt)
 	}
 
 	snap := state.NewSnapshot(projects, instances)
@@ -230,13 +253,13 @@ func (p *Poller) Poll(ctx context.Context, ch chan<- state.Snapshot) {
 }
 
 // cacheFor returns the per-instance cache, creating it on first use.
-func (p *Poller) cacheFor(name string) *instanceCache {
+func (p *Poller) cacheFor(caches map[string]*instanceCache, name string) *instanceCache {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	c, ok := p.caches[name]
+	c, ok := caches[name]
 	if !ok {
 		c = &instanceCache{deployByUUID: make(map[string]*deployCacheEntry)}
-		p.caches[name] = c
+		caches[name] = c
 	}
 	return c
 }
@@ -257,10 +280,9 @@ func carryForward(prev []state.ProjectState, instance string, err error, at time
 	return out
 }
 
-func (p *Poller) pollInstance(ctx context.Context, cfg *config.Config, inst config.Instance, prev []state.ProjectState) (state.InstanceState, []state.ProjectState, []state.InventoryProject) {
+func (p *Poller) pollInstance(ctx context.Context, cfg *config.Config, cache *instanceCache, inst config.Instance, prev []state.ProjectState) (state.InstanceState, []state.ProjectState, []state.InventoryProject) {
 	now := p.now()
 	instState := state.InstanceState{Name: inst.Name, URL: inst.URL}
-	cache := p.cacheFor(inst.Name)
 
 	if cache.client == nil {
 		client, err := p.factory(inst)
@@ -270,7 +292,9 @@ func (p *Poller) pollInstance(ctx context.Context, cfg *config.Config, inst conf
 			instState.StaleAt = &now
 			return instState, carryForward(prev, inst.Name, err, now), p.lastInventoryFor(inst.Name)
 		}
+		p.mu.Lock() // FetchDeploymentLogs reads it outside a poll
 		cache.client = client
+		p.mu.Unlock()
 	}
 	client := cache.client
 
